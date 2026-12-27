@@ -27,6 +27,15 @@ use hbb_common::{
 
 static NEXT_JOB_ID: AtomicI32 = AtomicI32::new(1);
 
+#[cfg(any(target_os = "android", test))]
+pub mod android;
+
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod android_transfer;
+
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod android_descriptor;
+
 pub mod download;
 
 #[cfg(test)]
@@ -42,6 +51,10 @@ pub fn update_next_job_id(id: i32) {
 }
 
 pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> {
+    #[cfg(any(target_os = "android", test))]
+    if android::is_path(path) {
+        return android::read_dir(&get_string(path), include_hidden);
+    }
     let mut dir = FileDirectory {
         path: get_string(path),
         ..Default::default()
@@ -146,6 +159,15 @@ pub fn get_path(path: &str) -> PathBuf {
 
 #[inline]
 pub fn get_home_as_string() -> String {
+    #[cfg(target_os = "android")]
+    match android::home() {
+        Ok(Some(path)) => return path,
+        Ok(None) => {}
+        Err(error) => {
+            log::trace!("Unable to load the selected document location: {}", error);
+            return android::ROOT.trim_end_matches('/').to_owned();
+        }
+    }
     get_string(&Config::get_home())
 }
 
@@ -208,7 +230,23 @@ fn read_dir_recursive(
     }
 }
 
+// Like OpenSSH sftp, copy only regular files: opening a FIFO blocks until a writer
+// appears, and a socket cannot be opened at all.
+#[cfg(unix)]
+fn is_special_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).map_or(false, |meta| !meta.file_type().is_file())
+}
+
+#[cfg(not(unix))]
+fn is_special_file(_path: &Path) -> bool {
+    false
+}
+
 pub fn get_recursive_files(path: &str, include_hidden: bool) -> ResultType<Vec<FileEntry>> {
+    #[cfg(any(target_os = "android", test))]
+    if android::is_path(Path::new(path)) {
+        return android::recursive_files(path, include_hidden);
+    }
     read_dir_recursive(&get_path(path), &get_path(""), include_hidden)
 }
 
@@ -221,8 +259,15 @@ fn read_empty_dirs_recursive(
     if path.is_dir() {
         // to-do: symbol link handling, cp the link rather than the content
         // to-do: file mode, for unix
-        let fd = read_dir(path, include_hidden)?;
-        if fd.entries.is_empty() {
+        let mut fd = read_dir(path, include_hidden)?;
+        // Links are skipped by the file transfer, so they cannot populate a folder.
+        if fd.entries.iter().all(|entry| {
+            matches!(
+                entry.entry_type.enum_value(),
+                Ok(FileType::FileLink | FileType::DirLink)
+            )
+        }) {
+            fd.entries.clear();
             dirs.push(fd);
         } else {
             for entry in fd.entries.iter() {
@@ -254,6 +299,10 @@ pub fn get_empty_dirs_recursive(
     path: &str,
     include_hidden: bool,
 ) -> ResultType<Vec<FileDirectory>> {
+    #[cfg(any(target_os = "android", test))]
+    if android::is_path(Path::new(path)) {
+        return android::empty_dirs(path, include_hidden);
+    }
     read_empty_dirs_recursive(&get_path(path), &get_path(""), include_hidden)
 }
 
@@ -397,6 +446,9 @@ pub struct FileDigest {
 #[derive(Default, Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferJob {
+    #[cfg(any(target_os = "android", all(test, unix)))]
+    #[serde(skip)]
+    document_transfer: android_transfer::DocumentTransfer,
     pub id: i32,
     pub r#type: JobType,
     pub remote: String,
@@ -425,6 +477,9 @@ pub struct TransferJob {
     digest: FileDigest,
     #[serde(skip)]
     download: Option<download::DownloadState>,
+    /// The peer takes `FileTransferError::skipped`, so files that cannot be opened are left out.
+    #[serde(skip)]
+    pub skip_unreadable: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -465,7 +520,7 @@ fn get_ext(name: &str) -> &str {
 fn is_compressed_file(name: &str) -> bool {
     let compressed_exts = ["xz", "gz", "zip", "7z", "rar", "bz2", "tgz", "png", "jpg"];
     let ext = get_ext(name);
-    compressed_exts.contains(&ext)
+    compressed_exts.iter().any(|x| ext.eq_ignore_ascii_case(x))
 }
 
 pub fn validate_file_name_no_traversal(name: &str) -> ResultType<()> {
@@ -525,6 +580,11 @@ fn validate_fs_path_argument(path: &str, arg_name: &str) -> ResultType<()> {
 }
 
 fn validate_no_symlink_components(base: &PathBuf, name: &str) -> ResultType<()> {
+    #[cfg(any(target_os = "android", test))]
+    if android::is_path(base) {
+        // Document IDs are resolved and confined to their grant by Android, not the OS filesystem.
+        return Ok(());
+    }
     if name.is_empty() {
         return Ok(());
     }
@@ -584,6 +644,10 @@ impl TransferJob {
         enable_overwrite_detection: bool,
     ) -> Self {
         log::info!("new write {}", data_source);
+        let is_download = is_remote && r#type == JobType::Generic;
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        let is_download = is_download
+            && !matches!(&data_source, DataSource::FilePath(path) if android::is_path(path));
         Self {
             id,
             r#type,
@@ -595,7 +659,7 @@ impl TransferJob {
             files: Vec::new(),
             total_size: 0,
             enable_overwrite_detection,
-            download: (is_remote && r#type == JobType::Generic).then(Default::default),
+            download: is_download.then(Default::default),
             ..Default::default()
         }
     }
@@ -619,7 +683,10 @@ impl TransferJob {
         let (files, total_size) = match &data_source {
             DataSource::FilePath(p) => {
                 let p = p.to_str().ok_or(anyhow!("Invalid path"))?;
-                let files = get_recursive_files(p, show_hidden)?;
+                let mut files = get_recursive_files(p, show_hidden)?;
+                // Not in the listing itself: a folder delete lists with it and must remove these.
+                let dir = Path::new(p);
+                files.retain(|f| f.name.is_empty() || !is_special_file(&dir.join(&f.name)));
                 let total_size = files.iter().map(|x| x.size).sum();
                 (files, total_size)
             }
@@ -658,6 +725,14 @@ impl TransferJob {
     #[inline]
     pub fn set_files(&mut self, files: Vec<FileEntry>) -> ResultType<()> {
         if self.is_download() && !self.files.is_empty() {
+            bail!("cannot replace an accepted download file list");
+        }
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_remote
+            && self.r#type == JobType::Generic
+            && self.is_document()
+            && !self.files.is_empty()
+        {
             bail!("cannot replace an accepted download file list");
         }
         validate_transfer_file_names(&files)?;
@@ -722,6 +797,10 @@ impl TransferJob {
     }
 
     pub fn modify_time(&self) {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() {
+            return;
+        }
         if self.is_download() {
             if let Err(err) = self.finish_download() {
                 log::error!("Failed to finish download {}: {}", self.id, err);
@@ -729,6 +808,11 @@ impl TransferJob {
             return;
         }
         if self.r#type == JobType::Printer {
+            return;
+        }
+        // Only a file this job opened is finished here. The sender may have skipped the
+        // current entry, and a .download beside it is then left from another transfer.
+        if self.data_stream.is_none() {
             return;
         }
         if let DataSource::FilePath(p) = &self.data_source {
@@ -751,8 +835,46 @@ impl TransferJob {
         }
     }
 
+    /// Like `modify_time()`, but returns a failed rename of the received `.download` file, so
+    /// the peer is not told that a file arrived when it is still under its temporary name.
+    pub fn finish_upload_file(&self) -> ResultType<()> {
+        if self.is_download() || self.r#type == JobType::Printer || self.data_stream.is_none() {
+            self.modify_time();
+            return Ok(());
+        }
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() {
+            return Ok(());
+        }
+        let DataSource::FilePath(p) = &self.data_source else {
+            return Ok(());
+        };
+        let Some(entry) = self.files.get(self.file_num as usize) else {
+            return Ok(());
+        };
+        let Some(path) = self.resolve_entry_path(p, &entry.name) else {
+            return Ok(());
+        };
+        let download_path = format!("{}.download", get_string(&path));
+        let digest_path = format!("{}.digest", get_string(&path));
+        std::fs::remove_file(digest_path).ok();
+        if let Err(err) = std::fs::rename(download_path, &path) {
+            bail!("Failed to save {}: {}", get_string(&path), err);
+        }
+        filetime::set_file_mtime(
+            &path,
+            filetime::FileTime::from_unix_time(entry.modified_time as _, 0),
+        )
+        .ok();
+        Ok(())
+    }
+
     pub fn remove_download_file(&self) {
-        if self.is_download() && self.data_stream.is_none() {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() {
+            return;
+        }
+        if self.data_stream.is_none() {
             return;
         }
         if self.r#type == JobType::Printer {
@@ -792,6 +914,10 @@ impl TransferJob {
         }
         if block.id != self.id {
             bail!("Wrong id");
+        }
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() {
+            return self.write_document(block).await;
         }
         match &self.data_source {
             DataSource::FilePath(p) => {
@@ -872,6 +998,10 @@ impl TransferJob {
     /// Open the data stream for the current file.
     /// Returns Ok(true) if job is done, Ok(false) otherwise.
     async fn open_data_stream(&mut self) -> ResultType<bool> {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() {
+            return self.open_document_stream().await;
+        }
         let file_num = self.file_num as usize;
         match &mut self.data_source {
             DataSource::FilePath(p) => {
@@ -909,8 +1039,47 @@ impl TransferJob {
         Ok(false)
     }
 
+    /// Opens the next file of a folder job, stepping over files that cannot be opened
+    /// (locked, unreadable or removed since the listing). Returns them as `(file_num, error)`.
+    pub async fn skip_unreadable_files(&mut self) -> Vec<(i32, String)> {
+        let mut skipped = Vec::new();
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() {
+            return skipped;
+        }
+        let DataSource::FilePath(p) = &self.data_source else {
+            return skipped;
+        };
+        if self.data_stream.is_some() || (self.files.len() == 1 && self.files[0].name.is_empty()) {
+            return skipped;
+        }
+        while let Some(entry) = self.files.get(self.file_num as usize) {
+            match File::open(Self::join(p, &entry.name)).await {
+                Ok(file) => {
+                    self.data_stream = Some(DataStream::FileStream(file));
+                    self.file_confirmed = false;
+                    self.file_is_waiting = false;
+                    break;
+                }
+                Err(err) => {
+                    skipped.push((self.file_num, err.to_string()));
+                    self.file_num += 1;
+                }
+            }
+        }
+        skipped
+    }
+
     /// Get current file's digest (last_modified, file_size) for overwrite detection.
     async fn get_current_digest(&self) -> ResultType<(u64, u64)> {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() {
+            let entry = self
+                .files
+                .get(self.file_num as usize)
+                .ok_or(anyhow!("Wrong file number"))?;
+            return Ok((entry.modified_time, entry.size));
+        }
         let meta = match self.data_stream.as_ref().ok_or(anyhow!("file is None"))? {
             DataStream::FileStream(file) => file.metadata().await?,
             DataStream::BufStream(_) => bail!("No digest for buf stream"),
@@ -999,6 +1168,10 @@ impl TransferJob {
                     self.data_stream = None;
                     self.file_confirmed = false;
                     self.file_is_waiting = false;
+                    #[cfg(any(target_os = "android", all(test, unix)))]
+                    if self.is_document() {
+                        self.fail_document_read(err.to_string());
+                    }
                     return Err(err.into());
                 }
                 Ok(n) => {
@@ -1011,6 +1184,10 @@ impl TransferJob {
         }
         unsafe { buf.set_len(offset) };
         if offset == 0 {
+            #[cfg(any(target_os = "android", all(test, unix)))]
+            if self.is_document() {
+                self.finish_document_read().await?;
+            }
             if matches!(self.data_source, DataSource::MemoryCursor(_)) {
                 self.data_stream.take();
                 return Ok(None);
@@ -1118,6 +1295,10 @@ impl TransferJob {
 
     /// Get job error message, useful for getting status when job had finished
     pub fn job_error(&self) -> Option<String> {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if let Some(error) = &self.document_transfer.error {
+            return Some(error.clone());
+        }
         if self.job_skipped() {
             return Some("skipped".to_string());
         }
@@ -1135,6 +1316,13 @@ impl TransferJob {
     }
 
     async fn set_stream_offset(&mut self, file_num: usize, offset: u64) {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() {
+            if let Err(error) = self.seek_document(offset).await {
+                self.fail_document_read(error.to_string());
+            }
+            return;
+        }
         if file_num >= self.files.len() {
             return;
         }
@@ -1189,6 +1377,10 @@ impl TransferJob {
     }
 
     pub async fn confirm(&mut self, r: &FileTransferSendConfirmRequest) -> bool {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() && self.is_remote {
+            self.confirm_document(r);
+        }
         if self.is_download() {
             self.confirm_download(r);
             // Open receiver resume streams in write() so validation errors reach the caller.
@@ -1246,6 +1438,21 @@ pub fn new_error<T: std::string::ToString>(id: i32, err: T, file_num: i32) -> Me
         id,
         error: err.to_string(),
         file_num,
+        ..Default::default()
+    });
+    let mut msg_out = Message::new();
+    msg_out.set_file_response(resp);
+    msg_out
+}
+
+#[inline]
+pub fn new_skip_error(id: i32, err: String, file_num: i32) -> Message {
+    let mut resp = FileResponse::new();
+    resp.set_error(FileTransferError {
+        id,
+        error: err,
+        file_num,
+        skipped: true,
         ..Default::default()
     });
     let mut msg_out = Message::new();
@@ -1362,15 +1569,28 @@ pub fn get_job_immutable(id: i32, jobs: &[TransferJob]) -> Option<&TransferJob> 
 }
 
 async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut hbb_common::Stream) -> ResultType<()> {
+    let mut failed = Vec::new();
     for job in jobs.iter_mut() {
         if job.is_last_job {
             continue;
         }
+        if job.skip_unreadable {
+            for (file_num, err) in job.skip_unreadable_files().await {
+                stream
+                    .send(&new_skip_error(job.id(), err, file_num))
+                    .await?;
+            }
+        }
         if let Err(err) = job.init_data_stream(stream).await {
+            // The peer drops the job on this error, so it would never confirm the next file.
+            failed.push(job.id());
             stream
                 .send(&new_error(job.id(), err, job.file_num()))
                 .await?;
         }
+    }
+    for id in failed {
+        let _ = remove_job(id, jobs);
     }
     Ok(())
 }
@@ -1389,6 +1609,8 @@ pub async fn handle_read_jobs(
         }
         match job.read().await {
             Err(err) => {
+                // The peer drops the job on this error, so it would never confirm the next file.
+                finished.push(job.id());
                 stream
                     .send(&new_error(job.id(), err, job.file_num()))
                     .await?;
@@ -1424,6 +1646,10 @@ pub async fn handle_read_jobs(
 }
 
 pub fn remove_all_empty_dir(path: &Path) -> ResultType<()> {
+    #[cfg(any(target_os = "android", test))]
+    if android::is_path(path) {
+        return android::remove_empty_tree(&get_string(path));
+    }
     let fd = read_dir(path, true)?;
     for entry in fd.entries.iter() {
         match entry.entry_type.enum_value() {
@@ -1442,6 +1668,10 @@ pub fn remove_all_empty_dir(path: &Path) -> ResultType<()> {
 
 #[inline]
 pub fn remove_file(file: &str) -> ResultType<()> {
+    #[cfg(any(target_os = "android", test))]
+    if android::is_path(Path::new(file)) {
+        return android::remove_file(file);
+    }
     validate_fs_path_argument(file, "file path")?;
     std::fs::remove_file(get_path(file))?;
     Ok(())
@@ -1449,6 +1679,10 @@ pub fn remove_file(file: &str) -> ResultType<()> {
 
 #[inline]
 pub fn create_dir(dir: &str) -> ResultType<()> {
+    #[cfg(any(target_os = "android", test))]
+    if android::is_path(Path::new(dir)) {
+        return android::operation("mkdir", dir);
+    }
     validate_fs_path_argument(dir, "directory path")?;
     std::fs::create_dir_all(get_path(dir))?;
     Ok(())
@@ -1456,6 +1690,10 @@ pub fn create_dir(dir: &str) -> ResultType<()> {
 
 #[inline]
 pub fn rename_file(path: &str, new_name: &str) -> ResultType<()> {
+    #[cfg(any(target_os = "android", test))]
+    if android::is_path(Path::new(path)) {
+        return android::rename(path, new_name);
+    }
     validate_fs_path_argument(path, "path")?;
     if new_name.is_empty() {
         bail!("new file name cannot be empty");
@@ -1493,6 +1731,26 @@ pub fn is_write_need_confirmation(
     file_path: &str,
     digest: &FileTransferDigest,
 ) -> ResultType<DigestCheckResult> {
+    #[cfg(any(target_os = "android", test))]
+    if android::is_path(Path::new(file_path)) {
+        android::validate(file_path)?;
+        if is_resume {
+            bail!("Document transfers must be restarted after interruption");
+        }
+        return match android::stat(file_path)? {
+            Some(entry) => Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
+                id: digest.id,
+                file_num: digest.file_num,
+                last_modified: entry.modified_time,
+                file_size: entry.size,
+                is_identical: entry.modified_time != 0
+                    && entry.modified_time == digest.last_modified
+                    && entry.size == digest.file_size,
+                ..Default::default()
+            })),
+            None => Ok(DigestCheckResult::NoSuchFile),
+        };
+    }
     let path = Path::new(file_path);
     let digest_file = format!("{}.digest", file_path);
     let download_file = format!("{}.download", file_path);
@@ -1534,7 +1792,8 @@ pub fn is_write_need_confirmation(
         // We decide to give the decision whether to override the existing file to users,
         // which obey the behavior of the file manager in our system.
         let mut is_identical = false;
-        if remote_mt == local_mt && digest.file_size == metadata.len() {
+        // The peer's digest only carries whole seconds (see `get_current_digest()`).
+        if remote_mt.as_secs() == local_mt.as_secs() && digest.file_size == metadata.len() {
             is_identical = true;
         }
         Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
@@ -1643,6 +1902,150 @@ mod tests {
             expected,
             err
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_preserves_folder_containing_only_a_hidden_link() {
+        let root = TestTempDir::new("rustdesk_hidden_link");
+        let folder = root.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink("missing", folder.join(".link")).unwrap();
+
+        let dirs = get_empty_dirs_recursive(&get_string(&root.path), true).unwrap();
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].path, get_string(&folder));
+        assert!(dirs[0].entries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_skips_sockets_and_fifos() {
+        let root = TestTempDir::new("rd_special");
+        std::fs::create_dir_all(&root.path).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(root.join(".socket")).unwrap();
+        let fifo = std::ffi::CString::new(get_string(&root.join(".fifo"))).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let source = DataSource::FilePath(root.path.clone());
+        let job = TransferJob::new_read(
+            1,
+            JobType::Generic,
+            String::new(),
+            source,
+            0,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let names: Vec<_> = job.files().iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, ["file"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_folder_removes_its_sockets_and_fifos() {
+        let root = TestTempDir::new("rd_sdel");
+        let dir = root.join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"data").unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join(".socket")).unwrap();
+        let fifo = std::ffi::CString::new(get_string(&dir.join(".fifo"))).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        // The controller's folder delete: list every file, remove each, then the folders.
+        for file in get_recursive_files(&get_string(&dir), true).unwrap() {
+            remove_file(&get_string(&dir.join(&file.name))).unwrap();
+        }
+        remove_all_empty_dir(&dir).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn upload_receiver_leaves_a_file_it_did_not_write() {
+        // The sender skipped "b" (the user kept it, or it could not be opened) and sent "c".
+        // The "b.download" is left from an earlier transfer.
+        let root = TestTempDir::new("rd_recv_skip");
+        std::fs::create_dir_all(&root.path).unwrap();
+        std::fs::write(root.join("b"), "kept").unwrap();
+        std::fs::write(root.join("b.download"), "partial").unwrap();
+        let kept_mtime = std::fs::metadata(root.join("b")).unwrap().modified().unwrap();
+        let mut job = TransferJob::new_write(
+            1,
+            JobType::Generic,
+            String::new(),
+            DataSource::FilePath(root.path.clone()),
+            0,
+            false,
+            false,
+            true,
+        );
+        job.set_files(
+            ["b", "c"]
+                .iter()
+                .map(|name| FileEntry {
+                    name: name.to_string(),
+                    modified_time: 1_000_000_000,
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .unwrap();
+        job.write(FileTransferBlock {
+            id: 1,
+            file_num: 1,
+            data: b"c".to_vec().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        job.modify_time();
+
+        assert_eq!(std::fs::read_to_string(root.join("b")).unwrap(), "kept");
+        let mtime = std::fs::metadata(root.join("b")).unwrap().modified().unwrap();
+        assert_eq!(mtime, kept_mtime);
+    }
+
+    #[tokio::test]
+    async fn folder_read_skips_a_file_it_cannot_open() {
+        let root = TestTempDir::new("rd_unreadable");
+        std::fs::create_dir_all(&root.path).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let source = DataSource::FilePath(root.path.clone());
+        let mut job = TransferJob::new_read(
+            1,
+            JobType::Generic,
+            String::new(),
+            source,
+            0,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("b")).unwrap();
+
+        let mut skipped = Vec::new();
+        let mut read = Vec::new();
+        loop {
+            for (file_num, _) in job.skip_unreadable_files().await {
+                skipped.push(job.files()[file_num as usize].name.clone());
+            }
+            match job.read().await.unwrap() {
+                Some(block) if !block.data.is_empty() => {
+                    read.push(job.files()[block.file_num as usize].name.clone());
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        read.sort();
+        assert_eq!(skipped, ["b"]);
+        assert_eq!(read, ["a", "c"]);
     }
 
     #[test]
@@ -1783,5 +2186,108 @@ mod tests {
 
         assert!(!src.exists());
         assert!(dst.exists());
+    }
+
+    #[test]
+    fn write_confirmation_compares_modified_time_in_seconds() {
+        let tmp_root = TestTempDir::new("rustdesk_digest_secs");
+        std::fs::create_dir_all(&tmp_root.path).expect("create temp dir");
+        let file = tmp_root.join("same.txt");
+        std::fs::write(&file, b"content").expect("create file");
+        let mtime = filetime::FileTime::from_unix_time(1_700_000_000, 500_000_000);
+        filetime::set_file_mtime(&file, mtime).expect("set mtime");
+        let digest = FileTransferDigest {
+            last_modified: 1_700_000_000,
+            file_size: 7,
+            ..Default::default()
+        };
+        assert!(matches!(
+            is_write_need_confirmation(false, &file.to_string_lossy(), &digest).unwrap(),
+            DigestCheckResult::NeedConfirm(d) if d.is_identical
+        ));
+    }
+
+    #[test]
+    fn compressed_file_extensions_ignore_case() {
+        // Cameras and phones name their photos IMG_0001.JPG.
+        assert!(is_compressed_file("IMG_0001.JPG"));
+        assert!(is_compressed_file("Backup.ZIP"));
+    }
+
+    // After the listing, a file of job 1 is replaced by a directory, which opens on unix and
+    // fails to read, and the first files of jobs 2 and 3 are removed, so they fail to open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_file_does_not_hold_up_later_jobs() {
+        let root = TestTempDir::new("rd_read_error");
+        let mut jobs = Vec::new();
+        for (id, dir) in [(1, "one"), (2, "two"), (3, "three"), (4, "four")] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            for name in ["a", "b", "c"] {
+                std::fs::write(root.join(dir).join(name), name).unwrap();
+            }
+            let source = DataSource::FilePath(root.join(dir));
+            let job = TransferJob::new_read(
+                id,
+                JobType::Generic,
+                String::new(),
+                source,
+                0,
+                true,
+                false,
+                true,
+            )
+            .unwrap();
+            jobs.push(job);
+        }
+        let unreadable = root.join("one").join(&jobs[0].files()[1].name);
+        std::fs::remove_file(&unreadable).unwrap();
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::remove_file(root.join("two").join(&jobs[1].files()[0].name)).unwrap();
+        std::fs::remove_file(root.join("three").join(&jobs[2].files()[0].name)).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, server_peer) = listener.accept().await.unwrap();
+        let mut host =
+            hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(server, server_peer));
+        let mut peer = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(client, addr));
+        let mut ended = Vec::new();
+        for _ in 0..50 {
+            handle_read_jobs(&mut jobs, &mut host).await.unwrap();
+            while let Some(Ok(bytes)) = peer.next_timeout(5).await {
+                let msg =
+                    <Message as hbb_common::protobuf::Message>::parse_from_bytes(&bytes).unwrap();
+                let Some(message::Union::FileResponse(response)) = msg.union else {
+                    continue;
+                };
+                match response.union {
+                    // Like the controller, which drops a job on its first error.
+                    Some(file_response::Union::Digest(d))
+                        if !ended.iter().any(|(id, _)| *id == d.id) =>
+                    {
+                        if let Some(job) = jobs.iter_mut().find(|job| job.id() == d.id) {
+                            job.confirm(&FileTransferSendConfirmRequest {
+                                id: d.id,
+                                file_num: d.file_num,
+                                union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(
+                                    0,
+                                )),
+                                ..Default::default()
+                            })
+                            .await;
+                        }
+                    }
+                    Some(file_response::Union::Error(e)) => ended.push((e.id, "failed")),
+                    Some(file_response::Union::Done(d)) => ended.push((d.id, "done")),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            ended,
+            [(2, "failed"), (3, "failed"), (1, "failed"), (4, "done")]
+        );
     }
 }

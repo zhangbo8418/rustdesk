@@ -56,6 +56,7 @@ class FileManagerPage extends StatefulWidget {
       {Key? key,
       required this.id,
       required this.password,
+      this.loginMethod = '',
       required this.isSharedPassword,
       this.tabController,
       this.connToken,
@@ -63,6 +64,7 @@ class FileManagerPage extends StatefulWidget {
       : super(key: key);
   final String id;
   final String? password;
+  final String loginMethod;
   final bool? isSharedPassword;
   final bool? forceRelay;
   final String? connToken;
@@ -96,9 +98,11 @@ class _FileManagerPageState extends State<FileManagerPage>
   void initState() {
     super.initState();
     _ffi = FFI(null);
+    _ffi.fileModel.restoreSortStyle();
     _ffi.start(widget.id,
         isFileTransfer: true,
         password: widget.password,
+        loginMethod: widget.loginMethod,
         isSharedPassword: widget.isSharedPassword,
         connToken: widget.connToken,
         forceRelay: widget.forceRelay);
@@ -266,7 +270,10 @@ class _FileManagerPageState extends State<FileManagerPage>
                               ),
                               Tooltip(
                                 waitDuration: Duration(milliseconds: 500),
-                                message: status,
+                                message: item.state == JobState.error &&
+                                        item.err.isNotEmpty
+                                    ? '$status\n${item.err}'
+                                    : status,
                                 child: Text(status,
                                     style: TextStyle(
                                       fontSize: 12,
@@ -438,6 +445,7 @@ class _FileManagerViewState extends State<FileManagerView> {
   final _listSearchBuffer = TimeoutStringBuffer();
   final _nameColWidth = 0.0.obs;
   final _modifiedColWidth = 0.0.obs;
+  final _typeColWidth = 0.0.obs;
   final _sizeColWidth = 0.0.obs;
   final _fileListScrollController = ScrollController();
   final _globalHeaderKey = GlobalKey();
@@ -520,7 +528,11 @@ class _FileManagerViewState extends State<FileManagerView> {
       _fileTransferMinimumWidth = defaultColumnWidth / 3;
       _nameColWidth.value = defaultColumnWidth;
       _modifiedColWidth.value = defaultColumnWidth;
-      _sizeColWidth.value = defaultColumnWidth;
+      // Size fills what is left, so Type's width comes out of it. 0.45 splits
+      // that space so both headers fit their label and sort arrow from about
+      // a 1,200 px window.
+      _typeColWidth.value = defaultColumnWidth * 0.45;
+      _sizeColWidth.value = defaultColumnWidth - _typeColWidth.value;
     }
 
     if (_windowWidthPrev != windowWidthNow) {
@@ -529,6 +541,7 @@ class _FileManagerViewState extends State<FileManagerView> {
       _fileTransferMinimumWidth *= difference;
       _nameColWidth.value *= difference;
       _modifiedColWidth.value *= difference;
+      _typeColWidth.value *= difference;
       _sizeColWidth.value *= difference;
     }
   }
@@ -1135,6 +1148,8 @@ class _FileManagerViewState extends State<FileManagerView> {
         final rows = filteredEntries.map((entry) {
           final sizeStr =
               entry.isFile ? readableFileSize(entry.size.toDouble()) : "";
+          final typeStr =
+              entry.isFile ? fileExtension(entry.name).toUpperCase() : "";
           final lastModifiedStr = entry.isDrive
               ? " "
               : "${entry.lastModified().toString().replaceAll(".000", "")}   ";
@@ -1283,6 +1298,29 @@ class _FileManagerViewState extends State<FileManagerView> {
                               onSecondaryTapDown: onSecondaryTapDown,
                             ),
                             // Divider from header.
+                            SizedBox(
+                              width: 2.0,
+                            ),
+                            GestureDetector(
+                              child: Obx(
+                                () => SizedBox(
+                                  width: _typeColWidth.value,
+                                  child: Text(
+                                    typeStr,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: selectedItems.items.contains(entry)
+                                          ? Colors.white70
+                                          : MyTheme.darkGray,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              onTap: onTap,
+                              onSecondaryTap: onSecondaryTap,
+                              onSecondaryTapDown: onSecondaryTapDown,
+                            ),
                             SizedBox(
                               width: 2.0,
                             ),
@@ -1550,7 +1588,15 @@ class _FileManagerViewState extends State<FileManagerView> {
           DraggableDivider(
               axis: Axis.vertical,
               onPointerMove: (dx) =>
-                  _onDrag(dx, _modifiedColWidth, _sizeColWidth),
+                  _onDrag(dx, _modifiedColWidth, _typeColWidth),
+              padding: padding),
+          Obx(
+            () => headerItemFunc(
+                _typeColWidth.value, SortBy.type, translate("Type")),
+          ),
+          DraggableDivider(
+              axis: Axis.vertical,
+              onPointerMove: (dx) => _onDrag(dx, _typeColWidth, _sizeColWidth),
               padding: padding),
           Expanded(
               child: headerItemFunc(

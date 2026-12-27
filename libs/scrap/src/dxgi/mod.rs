@@ -437,6 +437,24 @@ impl Capturer {
         self.output_texture = texture;
     }
 
+    /// Probe duplication access without copying or mapping desktop pixels.
+    pub fn probe_frame(&mut self) -> io::Result<()> {
+        const NO_WAIT: UINT = 0;
+        if self.is_gdi() || self.duplication.is_null() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        // Release just before acquiring again to avoid redundant DXGI copies between polls.
+        self.release_frame()?;
+        let mut info = mem::MaybeUninit::<DXGI_OUTDUPL_FRAME_INFO>::uninit();
+        let mut frame = ptr::null_mut();
+        wrap_hresult(unsafe {
+            (*self.duplication.0).AcquireNextFrame(NO_WAIT, info.as_mut_ptr(), &mut frame)
+        })?;
+        self.frame_state = FrameState::Acquired;
+        drop(ComPtr(frame));
+        Ok(())
+    }
+
     unsafe fn load_frame(&mut self, timeout: UINT) -> io::Result<(*const u8, i32)> {
         if self.duplication.0.is_null() {
             return Err(io::ErrorKind::AddrNotAvailable.into());
@@ -793,8 +811,7 @@ impl Displays {
         let mut all = Vec::new();
         let mut i: DWORD = 0;
         loop {
-            #[allow(invalid_value)]
-            let mut d: DISPLAY_DEVICEW = unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let mut d: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
             d.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as _;
             let ok = unsafe { EnumDisplayDevicesW(std::ptr::null(), i, &mut d as _, 0) };
             if ok == FALSE {
@@ -814,8 +831,7 @@ impl Displays {
                 gdi: true,
             };
             disp.desc.DeviceName = d.DeviceName;
-            #[allow(invalid_value)]
-            let mut m: DEVMODEW = unsafe { std::mem::MaybeUninit::uninit().assume_init() };
+            let mut m: DEVMODEW = unsafe { std::mem::zeroed() };
             m.dmSize = std::mem::size_of::<DEVMODEW>() as _;
             m.dmDriverExtra = 0;
             let ok = unsafe {

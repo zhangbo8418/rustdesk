@@ -26,10 +26,13 @@ pub mod win_topmost_window;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
 #[cfg(windows)]
 mod win_virtual_display;
 #[cfg(windows)]
-pub use win_virtual_display::restore_reg_connectivity;
+pub use win_virtual_display::{check_privacy_mode, restore_reg_connectivity};
 
 pub const INVALID_PRIVACY_MODE_CONN_ID: i32 = 0;
 pub const OCCUPIED: &'static str = "Privacy occupied by another one.";
@@ -62,6 +65,14 @@ pub trait PrivacyMode: Sync + Send {
     fn pre_conn_id(&self) -> i32;
 
     fn get_impl_key(&self) -> &str;
+
+    #[cfg(windows)]
+    fn add_prepared_virtual_display(&mut self, _index: u32) -> ResultType<()> {
+        bail!(
+            "Prepared virtual displays are unsupported for {}",
+            self.get_impl_key()
+        );
+    }
 
     #[inline]
     fn check_on_conn_id(&self, conn_id: i32) -> ResultType<bool> {
@@ -117,7 +128,15 @@ lazy_static::lazy_static! {
             {
                 macos::PRIVACY_MODE_IMPL.to_owned()
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            {
+                if linux::is_supported() {
+                    linux::PRIVACY_MODE_IMPL.to_owned()
+                } else {
+                    "".to_owned()
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
                 "".to_owned()
             }
@@ -147,6 +166,12 @@ lazy_static::lazy_static! {
         {
             map.insert(macos::PRIVACY_MODE_IMPL, |impl_key: &str| {
                 Box::new(macos::PrivacyModeImpl::new(impl_key))
+            });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            map.insert(linux::PRIVACY_MODE_IMPL, |impl_key: &str| {
+                Box::new(linux::PrivacyModeImpl::new(impl_key))
             });
         }
         #[cfg(windows)]
@@ -213,11 +238,67 @@ fn get_supported_impl(impl_key: &str) -> String {
     cur_impl
 }
 
-pub async fn turn_on_privacy(impl_key: &str, conn_id: i32) -> Option<ResultType<bool>> {
+#[cfg(windows)]
+pub fn prepare_virtual_display(
+    impl_key: &str,
+    conn_id: i32,
+) -> ResultType<Option<oneshot::Receiver<ResultType<Option<u32>>>>> {
+    const LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+    if get_supported_impl(impl_key) != PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+        || !crate::virtual_display_manager::is_amyuni_idd()
+        || !crate::virtual_display_manager::is_virtual_display_supported()
+        || get_privacy_mode_conn_id()
+            .is_some_and(|owner| owner != INVALID_PRIVACY_MODE_CONN_ID && owner != conn_id)
+    {
+        return Ok(None);
+    }
+    win_virtual_display::record_native_resolution();
+    let (tx, rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("privacy-prepare".to_owned())
+        .spawn(move || {
+            let result =
+                crate::virtual_display_manager::amyuni_idd::prepare_privacy_monitor(|| {
+                    tx.is_closed()
+                });
+            if let Err(Err(error)) = tx.send(result) {
+                hbb_common::throttled_log!(
+                    LOG_INTERVAL,
+                    debug,
+                    "Privacy mode preparation ended after cancellation: {}",
+                    error
+                );
+            }
+        })?;
+    Ok(Some(rx))
+}
+
+pub async fn turn_on_privacy(
+    impl_key: &str,
+    conn_id: i32,
+    #[cfg(windows)] prepared_display: Option<u32>,
+) -> Option<ResultType<bool>> {
+    #[cfg(windows)]
+    if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+        && crate::virtual_display_manager::is_amyuni_idd()
+    {
+        return turn_on_privacy_async(impl_key.to_string(), conn_id, prepared_display).await;
+    }
     if is_async_privacy_mode() {
-        turn_on_privacy_async(impl_key.to_string(), conn_id).await
+        turn_on_privacy_async(
+            impl_key.to_string(),
+            conn_id,
+            #[cfg(windows)]
+            prepared_display,
+        )
+        .await
     } else {
-        turn_on_privacy_sync(impl_key, conn_id)
+        turn_on_privacy_sync(
+            impl_key,
+            conn_id,
+            #[cfg(windows)]
+            prepared_display,
+        )
     }
 }
 
@@ -231,10 +312,19 @@ fn is_async_privacy_mode() -> bool {
 }
 
 #[inline]
-async fn turn_on_privacy_async(impl_key: String, conn_id: i32) -> Option<ResultType<bool>> {
+async fn turn_on_privacy_async(
+    impl_key: String,
+    conn_id: i32,
+    #[cfg(windows)] prepared_display: Option<u32>,
+) -> Option<ResultType<bool>> {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
-        let res = turn_on_privacy_sync(&impl_key, conn_id);
+        let res = turn_on_privacy_sync(
+            &impl_key,
+            conn_id,
+            #[cfg(windows)]
+            prepared_display,
+        );
         let _ = tx.send(res);
     });
     // Wait at most 7.5 seconds for the result.
@@ -249,7 +339,11 @@ async fn turn_on_privacy_async(impl_key: String, conn_id: i32) -> Option<ResultT
     }
 }
 
-fn turn_on_privacy_sync(impl_key: &str, conn_id: i32) -> Option<ResultType<bool>> {
+fn turn_on_privacy_sync(
+    impl_key: &str,
+    conn_id: i32,
+    #[cfg(windows)] prepared_display: Option<u32>,
+) -> Option<ResultType<bool>> {
     // Check if privacy mode is already on or occupied by another one
     let mut privacy_mode_lock = PRIVACY_MODE.lock().unwrap();
 
@@ -290,8 +384,16 @@ fn turn_on_privacy_sync(impl_key: &str, conn_id: i32) -> Option<ResultType<bool>
         }
     }
 
+    let privacy_mode = privacy_mode_lock.as_mut()?;
+    #[cfg(windows)]
+    if let Some(index) = prepared_display {
+        if let Err(error) = privacy_mode.add_prepared_virtual_display(index) {
+            return Some(Err(error));
+        }
+    }
+
     // turn on privacy mode
-    Some(privacy_mode_lock.as_mut()?.turn_on_privacy(conn_id))
+    Some(privacy_mode.turn_on_privacy(conn_id))
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -384,7 +486,16 @@ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
         // doesn't provide multiple modes like Windows does.
         vec![(macos::PRIVACY_MODE_IMPL, "privacy_mode_impl_macos_tip")]
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        // The "Mode 1" key lets the controller's privacy mode shortcut find it.
+        if DEFAULT_PRIVACY_MODE_IMPL.is_empty() {
+            Vec::new()
+        } else {
+            vec![(linux::PRIVACY_MODE_IMPL, "privacy_mode_impl_mag_tip")]
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         Vec::new()
     }

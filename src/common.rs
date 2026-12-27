@@ -128,7 +128,16 @@ impl Drop for SimpleCallOnReturn {
     }
 }
 
+/// `sodium_init()` chooses libsodium's implementations, so it runs before anything else uses the
+/// library: a later call swaps Poly1305 under a computation another thread is in the middle of.
+pub fn init_sodium() {
+    if hbb_common::sodiumoxide::init().is_err() {
+        log::error!("Failed to initialize libsodium");
+    }
+}
+
 pub fn global_init() -> bool {
+    init_sodium();
     #[cfg(all(target_os = "linux", feature = "drm"))]
     crate::platform::linux::dispatch_wayland_display_probe();
     #[cfg(target_os = "linux")]
@@ -247,8 +256,7 @@ pub fn need_fs_cm_send_files() -> bool {
     }
 }
 
-/// Android is scoped-storage only: the peer may never touch anything outside the app
-/// workspace (`Config::get_home()`, i.e. the app-specific external files directory).
+/// Android peers may access only the current shared file-transfer location.
 ///
 /// Every peer supplied path must be validated with this before it reaches the
 /// filesystem, for reads, writes, renames, creations and deletions alike. The path is
@@ -260,6 +268,22 @@ pub fn need_fs_cm_send_files() -> bool {
 #[cfg(target_os = "android")]
 pub fn is_peer_path_allowed(path: &str, allow_empty: bool) -> bool {
     use std::path::{Component, Path, PathBuf};
+
+    if base::fs::android::is_path(Path::new(path)) {
+        return match base::fs::android::allowed(path) {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
+                hbb_common::throttled_log!(
+                    ERROR_LOG_INTERVAL,
+                    warn,
+                    "Document access denied: {}",
+                    error
+                );
+                false
+            }
+        };
+    }
 
     // Canonicalize the deepest existing ancestor and re-append the missing tail.
     fn resolve(path: &Path) -> Option<PathBuf> {
@@ -287,7 +311,7 @@ pub fn is_peer_path_allowed(path: &str, allow_empty: bool) -> bool {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return false;
     }
-    let home = Config::get_home();
+    let home = base::fs::get_path(&base::fs::get_home_as_string());
     let home = home.canonicalize().unwrap_or(home);
     if home.as_os_str().is_empty() {
         return false;
@@ -300,6 +324,24 @@ pub fn is_peer_path_allowed(path: &str, allow_empty: bool) -> bool {
 #[cfg(not(target_os = "android"))]
 pub fn is_peer_path_allowed(_path: &str, _allow_empty: bool) -> bool {
     true
+}
+
+#[cfg(target_os = "android")]
+pub async fn is_peer_path_allowed_async(path: &str, allow_empty: bool) -> bool {
+    let path = path.to_owned();
+    match tokio::task::spawn_blocking(move || is_peer_path_allowed(&path, allow_empty)).await {
+        Ok(allowed) => allowed,
+        Err(error) => {
+            const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
+            hbb_common::throttled_log!(
+                ERROR_LOG_INTERVAL,
+                error,
+                "File-transfer access check failed: {}",
+                error
+            );
+            false
+        }
+    }
 }
 
 #[inline]
@@ -945,7 +987,7 @@ pub fn get_sysinfo() -> serde_json::Value {
     let cpu_name = cpus.first().map(|x| x.brand()).unwrap_or_default();
     let cpu_name = cpu_name.trim_end();
     let cpu_freq = cpus.first().map(|x| x.frequency()).unwrap_or_default();
-    let cpu_freq = (cpu_freq as f64 / 1024. * 100.).round() / 100.;
+    let cpu_freq = (cpu_freq as f64 / 1000. * 100.).round() / 100.;
     let cpu = if cpu_freq > 0. {
         format!("{}, {}GHz, ", cpu_name, cpu_freq)
     } else {
@@ -990,7 +1032,22 @@ pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
     hbb_common::socket_client::increase_port(host, offset)
 }
 
+/// A relay uuid arrives from the network and is sent on to the relay address, so bound what it
+/// may carry; it is an opaque pairing key, so do not pin today's UUID format.
+pub fn check_relay_uuid(uuid: &str) -> ResultType<()> {
+    if uuid.is_empty()
+        || uuid.len() > 128
+        || !uuid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("invalid relay uuid (length {})", uuid.len());
+    }
+    Ok(())
+}
+
 pub const POSTFIX_SERVICE: &'static str = "_service";
+pub const POSTFIX_MCP: &str = "_mcp";
 
 #[inline]
 pub fn is_control_key(evt: &KeyEvent, key: &ControlKey) -> bool {
@@ -1615,13 +1672,14 @@ fn is_tcp_proxy_api_target(url: &str) -> bool {
 
 #[inline]
 fn should_throttle_log(url: &str) -> bool {
-    url::Url::parse(url)
-        .map(|parsed| parsed.path().ends_with("/api/heartbeat"))
-        .unwrap_or(false)
+    url::Url::parse(url).is_ok_and(|url| {
+        url.path().ends_with("/api/heartbeat") || url.path().ends_with("/api/oidc/auth-query")
+    })
 }
 
 macro_rules! api_log {
     ($level:ident, $url:expr, $interval:expr, $($arg:tt)+) => {{
+        // Each macro expansion has its own throttle, so heartbeats and OIDC polls log independently.
         if should_throttle_log($url) {
             hbb_common::throttled_log!($interval, $level, $($arg)+);
         } else {
@@ -1649,13 +1707,27 @@ fn tcp_proxy_log_target(url: &str) -> String {
         .unwrap_or_else(|| "<invalid-url>".to_owned())
 }
 
+fn api_error_for_log(url: &str, detail: impl std::fmt::Display) -> String {
+    // Polling URLs carry the login code, and proxy errors can echo credentials.
+    // When the initial POST hits reqwest's redirect limit, the error includes the
+    // last visited URL. Its query string may contain a login ticket.
+    // https://docs.rs/reqwest/0.12.28/src/reqwest/redirect.rs.html#332
+    if url::Url::parse(url).is_ok_and(|url| {
+        url.path().ends_with("/api/oidc/auth") || url.path().ends_with("/api/oidc/auth-query")
+    }) {
+        "OIDC error details omitted".to_owned()
+    } else {
+        detail.to_string()
+    }
+}
+
 #[inline]
 fn get_tcp_proxy_addr() -> String {
     check_port(Config::get_rendezvous_server(), RENDEZVOUS_PORT)
 }
 
 /// Send an HTTP request via the rendezvous server's TCP proxy using protobuf.
-/// Connects with `connect_tcp` + `secure_tcp`, sends `HttpProxyRequest`,
+/// Connects with `connect_tcp` + `secure_tcp_required`, sends `HttpProxyRequest`,
 /// receives `HttpProxyResponse`.
 ///
 /// The entire operation (connect + handshake + send + receive) is wrapped in
@@ -1693,7 +1765,7 @@ async fn tcp_proxy_request(
     timeout(overall_timeout, async {
         let mut conn = socket_client::connect_tcp(&*tcp_addr, CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
-        secure_tcp_silent(&mut conn, &key).await?;
+        secure_tcp_required(&mut conn, &key).await?;
 
         let mut req = HttpProxyRequest::new();
         req.method = method.to_uppercase();
@@ -1852,7 +1924,7 @@ where
             http_result
                 .as_ref()
                 .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
+                .map_err(|e| api_error_for_log(url, e)),
         );
         match tcp_fn.await {
             Ok(resp) => return Ok(resp),
@@ -1861,8 +1933,8 @@ where
                     warn,
                     url,
                     API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
+                    "TCP proxy fallback also failed: {}",
+                    api_error_for_log(url, format_args!("{tcp_err:?}"))
                 );
             }
         }
@@ -2002,8 +2074,8 @@ async fn post_request_(
                             warn,
                             url,
                             API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
+                            "HTTP request failed: {}, try again, danger accept invalid cert",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         post_request_(
                             url,
@@ -2020,8 +2092,8 @@ async fn post_request_(
                             warn,
                             url,
                             API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again with native-tls",
-                            e
+                            "HTTP request failed: {}, try again with native-tls",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         post_request_(
                             url,
@@ -2114,9 +2186,12 @@ async fn get_http_response_async(
             Err(e) => {
                 if (tls_type.is_none() || danger_accept_invalid_cert.is_none()) && e.is_request() {
                     if danger_accept_invalid_cert.is_none() {
-                        log::warn!(
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
+                        api_log!(
+                            warn,
+                            url,
+                            API_LOG_INTERVAL,
+                            "HTTP request failed: {}, try again, danger accept invalid cert",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         get_http_response_async(
                             url,
@@ -2130,7 +2205,13 @@ async fn get_http_response_async(
                         )
                         .await
                     } else {
-                        log::warn!("HTTP request failed: {:?}, try again with native-tls", e);
+                        api_log!(
+                            warn,
+                            url,
+                            API_LOG_INTERVAL,
+                            "HTTP request failed: {}, try again with native-tls",
+                            api_error_for_log(url, format_args!("{e:?}"))
+                        );
                         get_http_response_async(
                             url,
                             tls_url,
@@ -2574,10 +2655,6 @@ pub async fn secure_tcp(conn: &mut Stream, key: &str) -> ResultType<()> {
     secure_tcp_impl(conn, key, true).await
 }
 
-async fn secure_tcp_silent(conn: &mut Stream, key: &str) -> ResultType<()> {
-    secure_tcp_impl(conn, key, false).await
-}
-
 /// Like [`secure_tcp`], but returns only once the server's key exchange has actually encrypted
 /// the stream; a server that answers with anything else, or with nothing, is an error, so the
 /// caller can withhold what it was about to send instead of sending it in the clear.
@@ -2587,7 +2664,8 @@ pub async fn secure_tcp_required(conn: &mut Stream, key: &str) -> ResultType<()>
     if use_ws() {
         return Ok(());
     }
-    if key_exchange(conn, key, true).await? {
+    // The API proxy opens a new connection for every heartbeat.
+    if key_exchange(conn, key, false).await? {
         Ok(())
     } else {
         bail!("the rendezvous server did not complete the key exchange");
@@ -3048,7 +3126,7 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
                         && (ip.segments()[0] & 0xe000) == 0x2000
                     {
                         // only use the first one, on mac, the first one is the stable
-                        // one, the last one is the temporary one. The middle ones are deperecated.
+                        // one, the last one is the temporary one. The middle ones are deprecated.
                         *PUBLIC_IPV6_ADDR.lock().unwrap() =
                             Some((SocketAddr::from((ip, 0)), Instant::now()));
                         log::debug!("Found public IPv6 address locally: {}", ip);
@@ -3295,7 +3373,28 @@ pub fn is_valid_untrusted_peer_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hbb_common::tokio::{
+        self,
+        time::{interval, interval_at, sleep, Duration, Instant, Interval},
+    };
 
+    #[test]
+    fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {
+        for uuid in [
+            "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12",
+            "E4C181D0-41C7-4AE6-8EF0-36581B6B2B12",
+            "01890a5d-ac96-774b-bcce-b302099a8057",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        ] {
+            assert!(check_relay_uuid(uuid).is_ok(), "rejected {uuid:?}");
+        }
+        let too_long = "a".repeat(129);
+        for uuid in ["", "\r\nPING\r\n", "a b", "a\0", too_long.as_str()] {
+            assert!(check_relay_uuid(uuid).is_err(), "accepted {uuid:?}");
+        }
+    }
+
+    #[test]
     fn parses_stable_rustdesk_release_url() {
         let update_url = "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6";
 
@@ -3331,10 +3430,6 @@ mod tests {
         }
     }
 
-    use hbb_common::tokio::{
-        self,
-        time::{interval, interval_at, sleep, Duration, Instant, Interval},
-    };
     use std::collections::HashSet;
 
     #[test]
@@ -3472,9 +3567,10 @@ mod tests {
         assert_eq!(times.len(), times2.len() + 3);
     }
 
-    // ThrottledInterval tick less times than tokio interval, if there're sleeps
+    // ThrottledInterval tick less times than tokio interval, if there're sleeps.
+    // The clock is paused, so a stalled runner cannot make two ticks look close together.
     #[allow(non_snake_case)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_RustDesk_interval_sleep() {
         let base_intervals = [interval_maker, interval_at_maker];
         for (i, maker) in base_intervals.into_iter().enumerate() {
@@ -3484,18 +3580,24 @@ mod tests {
             loop {
                 tokio::select! {
                     _ = timer.tick() => {
-                        times.push(get_timestamp_secs());
+                        times.push(Instant::now());
                         if times.len() == 5 {
                             break;
                         }
                     }
                 }
             }
-            // No multiple ticks in the `interval` time.
-            // Values in "times" are unique and are less than normal tokio interval.
-            // See previous test (test_tokio_time_interval_sleep) for comparison.
-            let times2: HashSet<u128> = HashSet::from_iter(times.clone());
-            assert_eq!(times.len(), times2.len(), "test: {}", i);
+            // No multiple ticks in the `interval` time: tokio's interval bursts the missed ticks
+            // with no gap, ThrottledInterval keeps them at least 0.9 * period apart.
+            for pair in times.windows(2) {
+                let gap = pair[1] - pair[0];
+                assert!(
+                    gap >= Duration::from_millis(900),
+                    "test: {}, gap: {:?}",
+                    i,
+                    gap
+                );
+            }
         }
     }
 
@@ -3574,6 +3676,21 @@ mod tests {
         assert_eq!(
             get_api_server_("".to_owned(), "2001:db8::1".to_owned()),
             "http://[2001:db8::1]:21114"
+        );
+    }
+
+    #[test]
+    fn oidc_retry_logs_omit_error_details() {
+        let auth_url = "https://example.test/tenant/api/oidc/auth";
+        let redirect_error = "too many redirects for https://idp.test/login?ticket=sample-ticket";
+        assert!(!api_error_for_log(auth_url, redirect_error).contains("sample-ticket"));
+
+        let detail = "failed to poll https://example.test/?code=sample-code";
+        let url = "https://example.test/tenant/api/oidc/auth-query?id=sample-id";
+        assert!(!api_error_for_log(url, detail).contains("sample-code"));
+        assert_eq!(
+            api_error_for_log("https://example.test/api/version", detail),
+            detail
         );
     }
 
@@ -3879,6 +3996,16 @@ mod tests {
         let mut conn = connect(&host).await;
         secure_tcp(&mut conn, &key).await.unwrap();
         assert!(!conn.is_secured());
+
+        let host = rendezvous_stub(serve).await;
+        let server = &config::EXE_RENDEZVOUS_SERVER;
+        let previous = std::mem::replace(&mut *server.write().unwrap(), host);
+        let result = tcp_proxy_request("GET", "https://example.com/api/test", &[], vec![]).await;
+        *server.write().unwrap() = previous;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("did not complete the key exchange"));
     }
 
     #[tokio::test]

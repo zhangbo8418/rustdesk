@@ -1,5 +1,5 @@
 use super::*;
-use hbb_common::{allow_err, anyhow};
+use hbb_common::anyhow;
 use base::platform::linux::DISTRO;
 use scrap::{
     is_cursor_embedded, set_map_err,
@@ -12,7 +12,7 @@ use std::io;
 use crate::{
     client::{
         SCRAP_OTHER_VERSION_OR_X11_REQUIRED, SCRAP_UBUNTU_HIGHER_REQUIRED,
-        SCRAP_X11_REQUIRED, SCRAP_XDP_PORTAL_UNAVAILABLE,
+        SCRAP_XDP_PORTAL_UNAVAILABLE,
     },
     platform::linux::is_x11,
 };
@@ -82,7 +82,9 @@ fn map_err_scrap(err: String) -> io::Error {
         } else if err_lower.contains("pipewire") {
             io::Error::new(io::ErrorKind::Other, SCRAP_OTHER_VERSION_OR_X11_REQUIRED)
         } else {
-            io::Error::new(io::ErrorKind::Other, SCRAP_X11_REQUIRED)
+            // Unclassified, so say what failed: "x11 expected" sent users off to switch to X11
+            // for faults X11 does not fix (#16829).
+            io::Error::new(io::ErrorKind::Other, err)
         }
     }
 }
@@ -423,6 +425,21 @@ pub(super) fn is_inited() -> Option<Message> {
     }
 }
 
+// With a restore token saved the portal normally answers without showing its picker, and
+// `is_inited`'s message would send the peer to select a screen nobody is asked to select. The
+// login holds the message back this long and drops it if the capture is up by then. A portal that
+// turned the token down is still showing its picker, and the message goes out.
+const SELECT_SCREEN_MSG_DELAY_MS: u64 = 3_000;
+
+pub(super) fn is_inited_msg_delay_ms() -> u64 {
+    // Only the server process hands the token to the portal, see scrap's `is_server_running`.
+    if crate::is_server() && scrap::wayland::pipewire::has_restore_token() {
+        SELECT_SCREEN_MSG_DELAY_MS
+    } else {
+        0
+    }
+}
+
 pub(super) async fn check_init() -> ResultType<()> {
     if !is_x11() {
         // try_read for the same reason as is_inited; when busy, the same look waits off the worker.
@@ -457,7 +474,7 @@ pub(super) async fn check_init() -> ResultType<()> {
                     // A display that falls back to PipeWire in a DRM session runs this apply
                     // too: it goes through the uinput apply thread, in turn with the DRM paths.
                     #[cfg(feature = "drm")]
-                    {
+                    if crate::platform::linux::drm_capture_enabled() {
                         let job = move |rt: &tokio::runtime::Runtime| {
                             super::display_service::note_input_map_unknown();
                             match rt.block_on(async {
@@ -491,6 +508,27 @@ pub(super) async fn check_init() -> ResultType<()> {
                                 error,
                                 "Failed to update mouse resolution: the uinput apply thread is gone"
                             );
+                        }
+                    } else {
+                        // allow-drm-capture off: the not(drm) apply below, kept in step with it.
+                        match timeout(
+                            3_000,
+                            input_service::update_mouse_resolution(minx, maxx, miny, maxy),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                super::display_service::set_wayland_uinput_rect((
+                                    minx, maxx, miny, maxy,
+                                ));
+                                super::display_service::set_wayland_layout_baseline(
+                                    scrap::wayland::display::get_display_rects_for_uinput(),
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                log::error!("Failed to update mouse resolution: {}", err)
+                            }
+                            Err(err) => log::error!("Failed to update mouse resolution: {}", err),
                         }
                     }
                     // Bound the IPC wait like the periodic refresh does, so a hung
@@ -595,6 +633,30 @@ fn init_displays() -> ResultType<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "drm")]
+pub(super) fn capture_display_count() -> usize {
+    monitor_count_for_capture(
+        super::display_service::get_sync_displays().len(),
+        super::drm_capturer::cached_display_count(),
+        *PIPEWIRE_INITIALIZED.read().unwrap(),
+    )
+}
+
+#[cfg(feature = "drm")]
+fn monitor_count_for_capture(
+    published: usize,
+    drm: Option<usize>,
+    pipewire_initialized: bool,
+) -> usize {
+    // A connector advertised at DRM login can be selected and captured before its layout is published.
+    // An active PipeWire session can also serve monitors on a card DRM could not open.
+    match drm {
+        Some(count) if pipewire_initialized => count.max(published),
+        Some(count) => count,
+        None => published,
+    }
 }
 
 pub(super) async fn get_displays_and_primary() -> ResultType<(Vec<DisplayInfo>, usize)> {

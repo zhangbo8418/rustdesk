@@ -21,10 +21,11 @@ const disable_change_permanent_password = handler.get_builtin_option("disable-ch
 const disable_change_id = handler.get_builtin_option("disable-change-id") == "Y";
 
 // html min-width, min-height not working on mac, below works for all
+// Sciter applies Windows DPI scaling to these minimum dimensions.
 if (incoming_only) {
-  view.windowMinSize = (scaleIt(incoming_only_width), scaleIt((handler.is_installed() || disable_installation) ? 300 : 390));
+  view.windowMinSize = (incoming_only_width, (handler.is_installed() || disable_installation) ? 300 : 390);
 } else {
-  view.windowMinSize = (scaleIt(560), scaleIt(300));
+  view.windowMinSize = (560, 300);
 }
 
 var app;
@@ -419,16 +420,18 @@ function open_custom_server_dialog() {
             }, 260, get_msgbox_width());
 }
 
-function open_whitelist_dialog() {
-    var is_opt_fixed = handler.is_option_fixed("whitelist");
-    var v = handler.get_option("whitelist");
+function open_ip_list_dialog(option) {
+    var is_opt_fixed = handler.is_option_fixed(option);
+    var v = handler.get_option(option);
     var old_value = v == default_option_whitelist ? '' : v.split(",").join("\n");
     var type_str = is_opt_fixed ? "custom-whitelist-nook" : "custom-whitelist";
     var readonly_attr = is_opt_fixed ? " readonly=\"readonly\"" : "";
     var grey_class = is_opt_fixed ? " class=\"grey-text\"" : "";
-    msgbox(type_str, translate("IP Whitelisting"), "<div .form> \
+    var title = option == "ip-blacklist" ? "IP blacklisting" : "IP Whitelisting";
+    var text = old_value.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    msgbox(type_str, translate(title), "<div .form> \
             <div" + grey_class + ">" + translate("whitelist_sep") + "</div> \
-            <textarea .outline-focus spellcheck=\"false\" name=\"text\" novalue=\"0.0.0.0\"" + readonly_attr + grey_class + " style=\"overflow: scroll-indicator; width:*; height: 140px; font-size: 1.2em; padding: 0.5em;\">" + old_value + "</textarea>\
+            <textarea .outline-focus spellcheck=\"false\" name=\"text\" novalue=\"0.0.0.0\"" + readonly_attr + grey_class + " style=\"overflow: scroll-indicator; width:*; height: 140px; font-size: 1.2em; padding: 0.5em;\">" + text + "</textarea>\
             </div> \
             ", "", function(res=null, show_progress) {
                 if (!res) return;
@@ -437,17 +440,15 @@ function open_whitelist_dialog() {
                 if (value) {
                     var values = value.split(/[\s,;\n]+/g);
                     for (var ip in values) {
-                        if (!ip.match(/^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]?|0)\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]?|0)\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]?|0)\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]?|0)(\/([1-9]|[1-2][0-9]|3[0-2])){0,1}$/)
-                            && !ip.match(/^(((?:[0-9A-Fa-f]{1,4}))*((?::[0-9A-Fa-f]{1,4}))*::((?:[0-9A-Fa-f]{1,4}))*((?::[0-9A-Fa-f]{1,4}))*|((?:[0-9A-Fa-f]{1,4}))((?::[0-9A-Fa-f]{1,4})){7})(\/([1-9]|[1-9][0-9]|1[0-1][0-9]|12[0-8])){0,1}$/)) {
-                            if (typeof show_progress === 'function') show_progress(false, translate("Invalid IP") + ": " + ip);
-                            return;
+                        if (!handler.is_valid_ip_rule(ip)) {
+                            return translate("Invalid IP") + ": " + ip;
                         }
                     }
                     value = values.join("\n");
                 }
                 if (value == old_value) return;
                 if (!value) value = default_option_whitelist;
-                handler.set_option("whitelist", value.replace("\n", ","));
+                handler.set_option(option, value.replace("\n", ","));
                 if (typeof show_progress === 'function') show_progress(-1);
             }, 300, get_msgbox_width());
 }
@@ -528,6 +529,7 @@ class MyIdMenu: Reactor.Component {
                 {!disable_settings && <li #allow-remote-config-modification><span>{svg_checkmark}</span>{translate('Enable remote configuration modification')}</li>}
                 {!disable_settings && <div .separator />}
                 {!disable_settings && !hide_server_settings && <li #custom-server>{translate('ID/Relay Server')}</li>}
+                {!disable_settings && <li #ip-blacklist title={translate('ip_blacklist_tip')}>{translate('IP blacklisting')}</li>}
                 {!disable_settings && <li #whitelist title={translate('whitelist_tip')}>{translate('IP Whitelisting')}</li>}
                 {!disable_settings && !hide_proxy_settings && <li #socks5-server>{translate('Socks5/Http(s) Proxy')}</li>}
                 {!disable_settings && !hide_websocket_settings && <li #allow-websocket><span>{svg_checkmark}</span>{translate('Use WebSocket')}</li>}
@@ -585,8 +587,8 @@ class MyIdMenu: Reactor.Component {
                 var enabled = handler.get_option(id) == "Y";
                 el.attributes.toggleClass("selected", enabled);
                 el.attributes.toggleClass("line-through", !enabled);
-            } else if (id == "whitelist") {
-                // whitelist should be clickable even when fixed (to view the content)
+            } else if (id == "whitelist" || id == "ip-blacklist") {
+                // IP lists should be clickable even when fixed (to view the content)
                 // The dialog will show readonly textarea and no OK button when fixed
                 continue;
             }
@@ -622,8 +624,8 @@ class MyIdMenu: Reactor.Component {
         if (me.id && me.id.indexOf("allow-") == 0) {
             handler.set_option(me.id, handler.get_option(me.id) == "Y" ? default_option_no : "Y");
         }
-        if (me.id == "whitelist") {
-            open_whitelist_dialog();
+        if (me.id == "whitelist" || me.id == "ip-blacklist") {
+            open_ip_list_dialog(me.id);
         } else if (me.id == "custom-server") {
             open_custom_server_dialog();
         } else if (me.id == "socks5-server") {
@@ -710,6 +712,8 @@ class App: Reactor.Component
 
     function render() {
         var is_can_screen_recording = handler.is_can_screen_recording(false);
+        var show_install_daemon = is_win && !disable_installation && !outgoing_only && !service_stopped &&
+            handler.is_installed() && !handler.is_installed_daemon(false);
         return
             <div .app>
                     <div .left-pane style={incoming_only ? "width:*" : ""}>
@@ -728,11 +732,11 @@ class App: Reactor.Component
                         {!outgoing_only && <PasswordArea />}
                     </div>
                     {(!is_win || handler.is_installed() || disable_installation) ? "" : <InstallMe />}
-                    {software_update_url && !disable_installation ? <UpdateMe /> : ""}
-                    {is_win && handler.is_installed() && !software_update_url && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
+                    {software_update_url && !disable_installation && !show_install_daemon ? <UpdateMe /> : ""}
+                    {!show_install_daemon && is_win && handler.is_installed() && !software_update_url && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
                     {is_can_screen_recording ? "": <CanScreenRecording />}
                     {is_can_screen_recording && !handler.is_process_trusted(false) ? <TrustMe /> : ""}
-                    {!service_stopped && is_can_screen_recording && handler.is_process_trusted(false) && handler.is_installed() && !handler.is_installed_daemon(false) ? <InstallDaemon /> : ""}
+                    {(is_win ? show_install_daemon : !service_stopped && is_can_screen_recording && handler.is_process_trusted(false) && handler.is_installed() && !handler.is_installed_daemon(false)) ? <InstallDaemon /> : ""}
                     {system_error ? <SystemError /> : ""}
                     {!system_error && handler.is_login_wayland() && !handler.current_is_wayland() ? <FixWayland /> : ""}
                     {!system_error && handler.current_is_wayland() ? <ModifyDefaultLogin /> : ""}
@@ -919,7 +923,11 @@ class InstallDaemon: Reactor.Component {
     }
 
     event click $(#install-me) {
-        handler.is_installed_daemon(true);
+        if (is_win) {
+            handler.set_option("stop-service", default_option_no);
+        } else {
+            handler.is_installed_daemon(true);
+        }
     }
 }
 
@@ -1354,9 +1362,9 @@ event click $(li#custom-server) (_, me) {
     open_custom_server_dialog();
 }
 
-event click $(li#whitelist) (_, me) {
+event click $(li#whitelist, li#ip-blacklist) (_, me) {
     if (!outgoing_only) return;
-    open_whitelist_dialog();
+    open_ip_list_dialog(me.id);
 }
 
 event click $(li#socks5-server) (_, me) {
