@@ -1915,7 +1915,12 @@ mod tests {
 
     #[test]
     fn relay_request_must_name_a_relay_this_peer_offered() {
-        let host: std::net::SocketAddr = "127.0.0.1:21116".parse().unwrap();
+        let host: std::net::SocketAddr = format!(
+            "127.0.0.1:{}",
+            hbb_common::config::RENDEZVOUS_PORT
+        )
+        .parse()
+        .unwrap();
         let mediator = RendezvousMediator {
             addr: host.into_target_addr().unwrap(),
             host: host.to_string(),
@@ -1930,9 +1935,10 @@ mod tests {
             ..Default::default()
         };
         let uuid = "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12";
-        let reported = request("reported-relay.example:21117", uuid);
+        let relay_port = hbb_common::config::RELAY_PORT;
+        let reported = request(&format!("reported-relay.example:{}", relay_port), uuid);
         assert!(mediator.check_relay_request(&reported, now).is_ok());
-        let unknown = request("other-host.example:21117", uuid);
+        let unknown = request(&format!("other-host.example:{}", relay_port), uuid);
         assert!(mediator.check_relay_request(&unknown, now).is_err());
         let bad_uuid = request("reported-relay.example", "a\r\nb");
         assert!(mediator.check_relay_request(&bad_uuid, now).is_err());
@@ -1952,16 +1958,14 @@ mod tests {
     fn reported_relay_is_refused_once_it_expires() {
         let reported_at = Instant::now();
         super::remember_reported_relay("expiring-relay.example", reported_at);
+        let relay = format!(
+            "expiring-relay.example:{}",
+            hbb_common::config::RELAY_PORT
+        );
         let just_before = reported_at + super::REPORTED_RELAY_TTL - Duration::from_secs(1);
-        assert!(super::is_reported_relay(
-            "expiring-relay.example:21117",
-            just_before
-        ));
+        assert!(super::is_reported_relay(&relay, just_before));
         let expired = reported_at + super::REPORTED_RELAY_TTL;
-        assert!(!super::is_reported_relay(
-            "expiring-relay.example:21117",
-            expired
-        ));
+        assert!(!super::is_reported_relay(&relay, expired));
     }
 
     #[test]
